@@ -7397,6 +7397,20 @@ function projectFile(root, relative) {
   if (!file.startsWith(canonical + import_node_path.default.sep) || !import_node_fs.default.statSync(file).isFile()) throw Error("\u6587\u4EF6\u5FC5\u987B\u4F4D\u4E8E\u9879\u76EE\u5185");
   return file;
 }
+function localFile(filePath, label) {
+  if (typeof filePath !== "string" || !filePath.trim() || filePath.includes("\0")) throw Error(`${label}\u8DEF\u5F84\u4E0D\u80FD\u4E3A\u7A7A`);
+  const resolved = import_node_path.default.resolve(filePath.trim());
+  let canonical;
+  try {
+    canonical = import_node_fs.default.realpathSync(resolved);
+  } catch (e) {
+    const code = e.code;
+    if (code === "ENOENT" || code === "ENOTDIR") throw Error(`${label}\u6587\u4EF6\u4E0D\u5B58\u5728\uFF1A${resolved}`);
+    throw e;
+  }
+  if (!import_node_fs.default.statSync(canonical).isFile()) throw Error(`${label}\u8DEF\u5F84\u4E0D\u662F\u666E\u901A\u6587\u4EF6\uFF1A${resolved}`);
+  return canonical;
+}
 function atomicJSON(file, value) {
   const tmp = `${file}.${(0, import_node_crypto.randomUUID)()}.tmp`;
   try {
@@ -7411,6 +7425,18 @@ function writeProjectJSON(root, relative, value) {
   const name = parts.pop();
   const parent = parts.length ? childDirectory(root, parts.join("/")) : import_node_fs.default.realpathSync(root);
   atomicJSON(import_node_path.default.join(parent, name), value);
+}
+function writeDataJSON(dataDir, name, value) {
+  if (!name || name === "." || name === ".." || /[/\\:\x00]/.test(name)) throw Error("\u6570\u636E\u6587\u4EF6\u540D\u65E0\u6548");
+  import_node_fs.default.mkdirSync(dataDir, { recursive: true, mode: 448 });
+  const canonical = import_node_fs.default.realpathSync(dataDir);
+  const target = import_node_path.default.join(canonical, name);
+  try {
+    if (import_node_fs.default.lstatSync(target).isSymbolicLink()) throw Error("\u6570\u636E\u6587\u4EF6\u4E0D\u80FD\u662F\u7B26\u53F7\u94FE\u63A5");
+  } catch (e) {
+    if (e.code !== "ENOENT") throw e;
+  }
+  atomicJSON(target, value);
 }
 function readSmallJSON(file) {
   const stat = import_node_fs.default.lstatSync(file);
@@ -7967,6 +7993,44 @@ function text(value, field) {
   if (typeof value !== "string" || !value.trim() || value.includes("\0")) throw Error(`${field}\u4E0D\u80FD\u4E3A\u7A7A`);
   return value.trim();
 }
+function normalizeTagList(tags, errorMessage) {
+  if (!Array.isArray(tags) || tags.length > 10) throw Error(errorMessage);
+  return [...new Set(tags.map((tag) => {
+    const normalized = text(tag, "\u8BDD\u9898").replace(/^#/, "");
+    if (!normalized || [...normalized].length > 20 || /[#\x00-\x1f]/.test(normalized)) throw Error("\u6807\u7B7E\u987B\u5728 20 \u5B57\u4EE5\u5185\uFF0C\u4E0D\u80FD\u6709\u63A7\u5236\u5B57\u7B26\u6216\u591A\u4F59\u7684 #");
+    return normalized;
+  }))];
+}
+async function inspectVideo(videoPath) {
+  const stat = import_node_fs3.default.statSync(videoPath);
+  if (![".mp4", ".mov", ".m4v"].includes(import_node_path3.default.extname(videoPath).toLowerCase()) || stat.size === 0) throw Error("\u8BF7\u9009\u62E9\u975E\u7A7A\u7684 MP4\u3001MOV \u6216 M4V \u89C6\u9891");
+  const hash = (0, import_node_crypto3.createHash)("sha256");
+  for await (const chunk of import_node_fs3.default.createReadStream(videoPath)) hash.update(chunk);
+  return { videoHash: hash.digest("hex"), videoSize: stat.size, videoModified: Math.floor(stat.mtimeMs), videoDuration: mp4Duration(videoPath) };
+}
+function checkCoverImage(file) {
+  if (![".png", ".jpg", ".jpeg"].includes(import_node_path3.default.extname(file).toLowerCase()) || import_node_fs3.default.statSync(file).size === 0) {
+    throw Error("\u5C01\u9762\u9700\u8981\u975E\u7A7A\u7684 PNG \u6216 JPEG \u56FE\u7247");
+  }
+  return file;
+}
+async function buildDirectDraft(input) {
+  const videoPath = localFile(input.video, "\u89C6\u9891");
+  const videoMeta = await inspectVideo(videoPath);
+  const rawTitle = input.title !== void 0 && input.title.trim() !== "" ? input.title : import_node_path3.default.basename(videoPath, import_node_path3.default.extname(videoPath));
+  const title = text(rawTitle, "\u6807\u9898");
+  if ([...title].length > 80) throw Error("B \u7AD9\u6807\u9898\u8D85\u8FC7 80 \u5B57\uFF0C\u8BF7\u5148\u4FEE\u6539");
+  if (input.content !== void 0 && (typeof input.content !== "string" || input.content.includes("\0"))) throw Error("\u7B80\u4ECB\u683C\u5F0F\u65E0\u6548");
+  const content = (input.content ?? "").trim();
+  const rawTags = input.tags === void 0 ? [] : Array.isArray(input.tags) ? input.tags : input.tags.split(/[,，、]+/).map((part) => part.trim()).filter(Boolean);
+  const normalizedTags = normalizeTagList(rawTags, "\u8BDD\u9898\u5E94\u662F\u6700\u591A 10 \u9879\u7684\u5217\u8868");
+  if ([...content].length > 2e3) throw Error("\u7B80\u4ECB\u8D85\u8FC7 2000 \u5B57\uFF0C\u8BF7\u5148\u7CBE\u7B80");
+  const covers = {};
+  if (input.cover !== void 0 && input.cover.trim() !== "") {
+    covers["16:10"] = checkCoverImage(localFile(input.cover, "\u5C01\u9762"));
+  }
+  return { title, content, tags: normalizedTags, video: videoPath, covers, ...videoMeta };
+}
 async function readDraft(root) {
   const file = projectFile(root, "publish.md");
   if (import_node_fs3.default.statSync(file).size > 262144) throw Error("publish.md \u592A\u5927");
@@ -7995,32 +8059,13 @@ ${attribution}`;
   const platformTags = copy.platform_hashtags ? record(copy.platform_hashtags) : {};
   const ownTags = Object.hasOwn(platformTags, "bilibili");
   const tags = ownTags ? platformTags.bilibili : copy.hashtags ?? [];
-  if (!Array.isArray(tags) || tags.length > 10) throw Error(ownTags ? "B \u7AD9\u8BDD\u9898\uFF08copy.platform_hashtags.bilibili\uFF09\u5E94\u662F\u6700\u591A 10 \u9879\u7684\u5217\u8868" : "\u8BDD\u9898\u5E94\u662F\u6700\u591A 10 \u9879\u7684\u5217\u8868");
-  const normalizedTags = [...new Set(tags.map((tag) => {
-    const normalized = text(tag, "\u8BDD\u9898").replace(/^#/, "");
-    if (!normalized || [...normalized].length > 20 || /[#\x00-\x1f]/.test(normalized)) throw Error("\u6807\u7B7E\u987B\u5728 20 \u5B57\u4EE5\u5185\uFF0C\u4E0D\u80FD\u6709\u63A7\u5236\u5B57\u7B26\u6216\u591A\u4F59\u7684 #");
-    return normalized;
-  }))];
+  const normalizedTags = normalizeTagList(tags, ownTags ? "B \u7AD9\u8BDD\u9898\uFF08copy.platform_hashtags.bilibili\uFF09\u5E94\u662F\u6700\u591A 10 \u9879\u7684\u5217\u8868" : "\u8BDD\u9898\u5E94\u662F\u6700\u591A 10 \u9879\u7684\u5217\u8868");
   if ([...content].length > 2e3) throw Error("\u7B80\u4ECB\u8D85\u8FC7 2000 \u5B57\uFF0C\u8BF7\u5148\u7CBE\u7B80");
   const videoPath = projectFile(root, text(video.path, "\u89C6\u9891\u8DEF\u5F84"));
-  if (![".mp4", ".mov", ".m4v"].includes(import_node_path3.default.extname(videoPath).toLowerCase()) || import_node_fs3.default.statSync(videoPath).size === 0) throw Error("\u8BF7\u9009\u62E9\u975E\u7A7A\u7684 MP4\u3001MOV \u6216 M4V \u89C6\u9891");
-  const hash = (0, import_node_crypto3.createHash)("sha256");
-  for await (const chunk of import_node_fs3.default.createReadStream(videoPath)) hash.update(chunk);
-  const videoHash = hash.digest("hex");
-  if (video.sha256 && video.sha256 !== videoHash) throw Error("\u6210\u7247\u5DF2\u53D8\u52A8\uFF0C\u8BF7\u5148\u5237\u65B0\u53D1\u5E03\u4FE1\u606F");
+  const videoMeta = await inspectVideo(videoPath);
+  if (video.sha256 && video.sha256 !== videoMeta.videoHash) throw Error("\u6210\u7247\u5DF2\u53D8\u52A8\uFF0C\u8BF7\u5148\u5237\u65B0\u53D1\u5E03\u4FE1\u606F");
   const covers = pickCovers(root, cover.images);
-  const stat = import_node_fs3.default.statSync(videoPath);
-  return {
-    title,
-    content,
-    tags: normalizedTags,
-    video: videoPath,
-    videoHash,
-    covers,
-    videoSize: stat.size,
-    videoModified: Math.floor(stat.mtimeMs),
-    videoDuration: mp4Duration(videoPath)
-  };
+  return { title, content, tags: normalizedTags, video: videoPath, covers, ...videoMeta };
 }
 function mp4Duration(file) {
   let fd;
@@ -8077,10 +8122,7 @@ function pickCovers(root, images) {
     if (!paths.length) continue;
     if (paths.length > 1) throw Error(`\u6709\u591A\u5F20 ${ratio} \u5019\u9009\u5C01\u9762\uFF0C\u8BF7\u5728\u7247\u573A\u4E3A B \u7AD9\u767B\u8BB0\u4E00\u5F20\u660E\u786E\u7684\u5C01\u9762`);
     const file = projectFile(root, paths[0]);
-    if (![".png", ".jpg", ".jpeg"].includes(import_node_path3.default.extname(file).toLowerCase()) || import_node_fs3.default.statSync(file).size === 0) {
-      throw Error("\u5C01\u9762\u9700\u8981\u975E\u7A7A\u7684 PNG \u6216 JPEG \u56FE\u7247");
-    }
-    covers[ratio] = file;
+    covers[ratio] = checkCoverImage(file);
   }
   return covers;
 }
@@ -8310,7 +8352,8 @@ async function fetchAvatar(raw) {
     });
   }
 }
-var defaults = { open: openBrowser, page: Page.create, draft: readDraft, prepare: preparePage, avatar: fetchAvatar, sleep: delay, bridge: connectBridge, loginTimeout: 10 * 6e4 };
+var defaults = { open: openBrowser, page: Page.create, draft: readDraft, directDraft: buildDirectDraft, prepare: preparePage, avatar: fetchAvatar, sleep: delay, bridge: connectBridge, loginTimeout: 10 * 6e4 };
+var allowedParams = /* @__PURE__ */ new Set(["account", "again", "video", "cover", "title", "content", "tags"]);
 function object(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw Error("\u63D2\u4EF6\u8F93\u5165\u5FC5\u987B\u662F JSON \u5BF9\u8C61");
   return value;
@@ -8319,13 +8362,27 @@ function parameter(value, label) {
   if (typeof value !== "string" || !value.trim() || value.length > 500) throw Error(`${label}\u65E0\u6548`);
   return value;
 }
+function optionalString(value) {
+  return typeof value === "string" && value.trim() !== "" ? value : void 0;
+}
+function isAgain(value) {
+  return value === true || value === "1" || value === "true";
+}
 function validateRequest(raw) {
   const r = object(raw);
   if (typeof r.data_dir !== "string" || !import_node_path5.default.isAbsolute(r.data_dir)) throw Error("data_dir \u9700\u8981\u7EDD\u5BF9\u8DEF\u5F84");
   if (typeof r.project_root !== "string" || r.project_root !== "" && !import_node_path5.default.isAbsolute(r.project_root)) throw Error("project_root \u9700\u8981\u7EDD\u5BF9\u8DEF\u5F84");
   const params = object(r.params ?? {}), settings = object(r.settings ?? {});
-  for (const key of Object.keys(params)) if (!["account", "again"].includes(key)) throw Error(`\u4E0D\u652F\u6301\u53C2\u6570 ${key}\uFF1B\u63D2\u4EF6\u4E0D\u4F1A\u81EA\u52A8\u53D1\u5E03`);
-  for (const value of Object.values(params)) if (typeof value !== "string" || value.length > 500) throw Error("\u53C2\u6570\u9700\u8981\u5B57\u7B26\u4E32");
+  for (const [key, value] of Object.entries(params)) {
+    if (!allowedParams.has(key)) throw Error(`\u4E0D\u652F\u6301\u53C2\u6570 ${key}\uFF1B\u63D2\u4EF6\u4E0D\u4F1A\u81EA\u52A8\u53D1\u5E03`);
+    if (key === "again") {
+      if (typeof value === "boolean") continue;
+      if (typeof value === "string" && value.length <= 20 && !value.includes("\0")) continue;
+      throw Error("\u53C2\u6570 again \u9700\u8981\u5E03\u5C14\u503C\u6216\u5B57\u7B26\u4E32");
+    }
+    const maxLen = key === "content" ? 1e4 : key === "video" || key === "cover" ? 4096 : key === "title" || key === "tags" ? 2e3 : 500;
+    if (typeof value !== "string" || value.length > maxLen || value.includes("\0")) throw Error(`\u53C2\u6570 ${key} \u9700\u8981\u5B57\u7B26\u4E32`);
+  }
   const browser = r.browser === void 0 ? void 0 : validateBridge(r.browser);
   return { project_root: r.project_root, data_dir: r.data_dir, params, settings, browser };
 }
@@ -8348,18 +8405,34 @@ async function runOperation(operation, raw, progress = () => {
   const request2 = validateRequest(raw);
   if (!operations.includes(operation)) throw Error("\u4E0D\u652F\u6301\u8FD9\u4E2A\u64CD\u4F5C\uFF1B\u63D2\u4EF6\u53EA\u4E0A\u4F20\u586B\u8868\uFF0C\u4E0D\u63D0\u4EA4\u53D1\u5E03");
   const { project_root: root, params } = request2;
+  const directVideo = optionalString(params.video);
   const store = new AccountStore(request2.data_dir);
   let account;
-  if (!root && operation === "prepare") throw Error("\u8981\u5728\u9879\u76EE\u91CC\u8FDB\u884C\uFF1A\u5148\u5728\u7247\u573A\u6253\u5F00\u8FD9\u4E2A\u9879\u76EE");
+  if (!root && operation === "prepare" && !directVideo) throw Error("\u8BF7\u5148\u6253\u5F00\u7247\u573A\u9879\u76EE\uFF0C\u6216\u76F4\u63A5\u4F20\u5165\u89C6\u9891\u8DEF\u5F84\uFF08video\uFF09\u8FDB\u884C\u72EC\u7ACB\u4E0A\u4F20");
   const update = (result) => {
-    if (!root || operation === "accounts") return;
-    writeProjectJSON(root, "production/bilibili/latest.json", { status: result.status, message: result.message, ...result.account ? { account: { id: result.account.id, name: result.account.name } } : {}, ...result.warnings ? { warnings: result.warnings } : {}, operation, updated_at: (/* @__PURE__ */ new Date()).toISOString() });
+    if (operation === "accounts") return;
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    if (root) {
+      writeProjectJSON(root, "production/bilibili/latest.json", { status: result.status, message: result.message, ...result.account ? { account: { id: result.account.id, name: result.account.name } } : {}, ...result.warnings ? { warnings: result.warnings } : {}, operation, updated_at: now });
+      if (operation === "prepare") {
+        const { account: acc, ...state } = result;
+        writeProjectJSON(root, "production/bilibili/state.json", {
+          ...state,
+          ...acc ? { account: { id: acc.id, name: acc.name } } : {},
+          updated_at: now
+        });
+      }
+      return;
+    }
     if (operation === "prepare") {
-      const { account: account2, ...state } = result;
-      writeProjectJSON(root, "production/bilibili/state.json", {
+      const { account: acc, ...state } = result;
+      writeDataJSON(request2.data_dir, "standalone-state.json", {
         ...state,
-        ...account2 ? { account: { id: account2.id, name: account2.name } } : {},
-        updated_at: (/* @__PURE__ */ new Date()).toISOString()
+        ...acc ? { account: { id: acc.id, name: acc.name } } : {},
+        ...directVideo ? { video: directVideo } : {},
+        mode: "projectless",
+        operation,
+        updated_at: now
       });
     }
   };
@@ -8387,7 +8460,13 @@ async function runOperation(operation, raw, progress = () => {
       return result2;
     }
     const result = await withAccountLock(store.profile(account.id), async () => {
-      const draft = operation === "prepare" ? await deps.draft(root) : null;
+      const draft = operation !== "prepare" ? null : directVideo ? await (deps.directDraft ?? buildDirectDraft)({
+        video: directVideo,
+        cover: optionalString(params.cover),
+        title: optionalString(params.title),
+        content: typeof params.content === "string" ? params.content : void 0,
+        tags: typeof params.tags === "string" ? params.tags : void 0
+      }) : await deps.draft(root);
       progress(0.05, `\u6B63\u5728\u6253\u5F00\u300C${account.name}\u300D\u7684 B \u7AD9\u7A97\u53E3`);
       const browser = await deps.open(store.profile(account.id), { bridge: request2.browser, account: account.id, label: account.name, upload: !!draft, hint: draft ? "\u8BF7\u68C0\u67E5\u8D26\u53F7\u4E0E\u5185\u5BB9\uFF0C\u53D1\u5E03\u7531\u4F60\u786E\u8BA4" : "\u5982\u9700\u91CD\u65B0\u767B\u5F55\uFF0C\u8BF7\u5728\u8FD9\u91CC\u767B\u5F55\u539F B \u7AD9\u8D26\u53F7\uFF0C\u7247\u573A\u4F1A\u81EA\u52A8\u66F4\u65B0\u8D26\u53F7\u8D44\u6599" });
       try {
@@ -8425,7 +8504,7 @@ async function runOperation(operation, raw, progress = () => {
             if (masked && !paused) mask(message, fraction);
           }, {
             resume,
-            again: params.again === "1",
+            again: isAgain(params.again),
             onUpload: () => {
               store.recordUpload(account.id, draft.videoHash);
               mask("\u6B63\u5728\u4E0A\u4F20\u89C6\u9891", 0.2);
@@ -8576,6 +8655,12 @@ for (const signal of ["SIGTERM", "SIGINT"]) process.once(signal, () => {
     try {
       writeProjectJSON(request.project_root, "production/bilibili/latest.json", result);
       if (process.argv[2] === "prepare") writeProjectJSON(request.project_root, "production/bilibili/state.json", result);
+    } catch {
+    }
+  } else if (request?.data_dir && process.argv[2] === "prepare") {
+    const result = { status: "interrupted", message: "\u64CD\u4F5C\u5DF2\u53D6\u6D88\uFF0CB \u7AD9\u7A97\u53E3\u4ECD\u4FDD\u7559\uFF0C\u8BF7\u81EA\u884C\u68C0\u67E5", mode: "projectless", operation: "prepare", updated_at: (/* @__PURE__ */ new Date()).toISOString() };
+    try {
+      writeDataJSON(request.data_dir, "standalone-state.json", result);
     } catch {
     }
   }

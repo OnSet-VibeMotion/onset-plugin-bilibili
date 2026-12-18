@@ -4,9 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { stringify } from 'yaml';
 import { AccountStore, newAccountID, withAccountLock } from '../src/accounts';
-import { mp4Duration, readDraft } from '../src/draft';
+import { buildDirectDraft, mp4Duration, readDraft } from '../src/draft';
 import { findPublished, sameFilm } from '../src/prepare';
-import { projectFile, writeProjectJSON } from '../src/files';
+import { localFile, projectFile, writeDataJSON, writeProjectJSON } from '../src/files';
 
 const roots: string[] = [];
 function temp() { const p = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'onset-bilibili-test-'))); roots.push(p); return p; }
@@ -185,5 +185,86 @@ describe('认出同一个成片', () => {
     expect(sameFilm({ name: 'other', size: 10 }, draft)).toBe(false);
     expect(sameFilm({ name: 'final', size: 11 }, draft)).toBe(false);
     expect(sameFilm({ name: 'final', size: 10 }, { ...draft, videoSize: undefined })).toBe(false);
+  });
+});
+
+describe('无项目直传素材与清单', () => {
+  it('buildDirectDraft 支持独立视频、封面、标题、简介与逗号分隔标签，并计算摘要与元数据', async () => {
+    const dir = temp();
+    const video = path.join(dir, 'clip.mp4');
+    const cover = path.join(dir, 'cover.jpg');
+    fs.writeFileSync(video, 'direct-video-bytes');
+    fs.writeFileSync(cover, 'direct-cover-bytes');
+    const d = await buildDirectDraft({ video, cover, title: '独立 B 站投稿标题', content: '一段 B 站简介', tags: '#AI, 效率，视频、AI' });
+    expect(d.title).toBe('独立 B 站投稿标题');
+    expect(d.content).toBe('一段 B 站简介');
+    expect(d.tags).toEqual(['AI', '效率', '视频']);
+    expect(d.video).toBe(video);
+    expect(d.covers).toEqual({ '16:10': cover });
+    expect(d.videoHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(d.videoSize).toBe(Buffer.byteLength('direct-video-bytes'));
+    expect(d.videoModified).toBe(Math.floor(fs.statSync(video).mtimeMs));
+    expect(d.videoDuration).toBeNull();
+  });
+
+  it('buildDirectDraft 缺省标题用视频文件名，缺省简介与封面允许为空，也支持数组标签', async () => {
+    const dir = temp();
+    const video = path.join(dir, 'B站演示.mov');
+    fs.writeFileSync(video, 'mov-bytes');
+    const d = await buildDirectDraft({ video, tags: ['#演示', '工具'] });
+    expect(d.title).toBe('B站演示');
+    expect(d.content).toBe('');
+    expect(d.covers).toEqual({});
+    expect(d.tags).toEqual(['演示', '工具']);
+  });
+
+  it('buildDirectDraft 校验 B 站标题上限、简介长度、标签规则、缺失视频与非法封面', async () => {
+    const dir = temp();
+    const video = path.join(dir, 'clip.mp4');
+    const empty = path.join(dir, 'empty.mp4');
+    const badExt = path.join(dir, 'bad.txt');
+    const webpCover = path.join(dir, 'cover.webp');
+    fs.writeFileSync(video, 'video');
+    fs.writeFileSync(empty, '');
+    fs.writeFileSync(badExt, 'text');
+    fs.writeFileSync(webpCover, 'webp');
+    await expect(buildDirectDraft({ video: path.join(dir, 'missing.mp4') })).rejects.toThrow('视频文件不存在');
+    await expect(buildDirectDraft({ video: dir })).rejects.toThrow('视频路径不是普通文件');
+    await expect(buildDirectDraft({ video: '' })).rejects.toThrow('视频路径不能为空');
+    await expect(buildDirectDraft({ video: empty })).rejects.toThrow('MP4');
+    await expect(buildDirectDraft({ video: badExt })).rejects.toThrow('MP4');
+    await expect(buildDirectDraft({ video, title: '长'.repeat(81) })).rejects.toThrow('80 字');
+    await expect(buildDirectDraft({ video, content: '字'.repeat(2001) })).rejects.toThrow('2000 字');
+    await expect(buildDirectDraft({ video, content: '含\0空字符' })).rejects.toThrow('简介格式无效');
+    await expect(buildDirectDraft({ video, tags: Array(11).fill('标签').join(',') })).rejects.toThrow('10 项');
+    await expect(buildDirectDraft({ video, tags: '超长'.repeat(11) })).rejects.toThrow('20 字');
+    await expect(buildDirectDraft({ video, tags: '坏#标签' })).rejects.toThrow('标签须在 20 字以内');
+    await expect(buildDirectDraft({ video, cover: path.join(dir, 'missing.png') })).rejects.toThrow('封面文件不存在');
+    await expect(buildDirectDraft({ video, cover: webpCover })).rejects.toThrow('PNG 或 JPEG');
+    expect(() => localFile(path.join(dir, 'missing.mp4'), '视频')).toThrow('视频文件不存在');
+  });
+
+  it('writeDataJSON 原子写入插件数据目录并拒绝非法文件名或符号链接目标', () => {
+    const data = temp(), outside = temp();
+    writeDataJSON(data, 'standalone-state.json', { status: 'ready_to_publish', mode: 'projectless' });
+    expect(JSON.parse(fs.readFileSync(path.join(data, 'standalone-state.json'), 'utf8'))).toMatchObject({ status: 'ready_to_publish', mode: 'projectless' });
+    expect(() => writeDataJSON(data, '../escape.json', {})).toThrow('数据文件名无效');
+    fs.writeFileSync(path.join(outside, 'target.json'), '{}');
+    fs.symlinkSync(path.join(outside, 'target.json'), path.join(data, 'link.json'));
+    expect(() => writeDataJSON(data, 'link.json', { bad: true })).toThrow('符号链接');
+  });
+
+  it('清单 prepare 操作声明 project: false 与直传参数且与 OnSet checkParams 兼容', () => {
+    const manifest = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, '../onset-station.json'), 'utf8'));
+    const prepare = manifest.ops.find((op: { name: string }) => op.name === 'prepare');
+    expect(prepare).toBeTruthy();
+    expect(prepare.trigger).toBe('user');
+    expect(prepare.project).toBe(false);
+    expect(prepare.params.account).toMatchObject({ type: 'string', required: true });
+    expect(prepare.params.again).toMatchObject({ type: 'boolean' });
+    for (const key of ['video', 'cover', 'title', 'content', 'tags']) {
+      expect(prepare.params[key]).toMatchObject({ type: 'string' });
+      expect(prepare.params[key].required).toBeUndefined();
+    }
   });
 });
