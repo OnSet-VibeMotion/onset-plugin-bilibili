@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { parseDocument } from 'yaml';
-import { projectFile } from './files';
+import { localFile, projectFile } from './files';
 
 export const coverRatios = ['16:10'] as const;
 export type CoverRatio = typeof coverRatios[number];
@@ -19,6 +19,13 @@ export interface Draft {
   videoDuration?: number | null;
   covers: Partial<Record<CoverRatio, string>>;
 }
+export interface DirectDraftInput {
+  video: string;
+  cover?: string;
+  title?: string;
+  content?: string;
+  tags?: string | string[];
+}
 function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('发布信息格式不正确');
   return value as Record<string, unknown>;
@@ -26,6 +33,50 @@ function record(value: unknown): Record<string, unknown> {
 function text(value: unknown, field: string): string {
   if (typeof value !== 'string' || !value.trim() || value.includes('\0')) throw Error(`${field}不能为空`);
   return value.trim();
+}
+function normalizeTagList(tags: unknown, errorMessage: string): string[] {
+  if (!Array.isArray(tags) || tags.length > 10) throw Error(errorMessage);
+  return [...new Set(tags.map(tag => {
+    const normalized = text(tag, '话题').replace(/^#/, '');
+    if (!normalized || [...normalized].length > 20 || /[#\x00-\x1f]/.test(normalized)) throw Error('标签须在 20 字以内，不能有控制字符或多余的 #');
+    return normalized;
+  }))];
+}
+async function inspectVideo(videoPath: string): Promise<{ videoHash: string; videoSize: number; videoModified: number; videoDuration: number | null }> {
+  const stat = fs.statSync(videoPath);
+  if (!['.mp4', '.mov', '.m4v'].includes(path.extname(videoPath).toLowerCase()) || stat.size === 0) throw Error('请选择非空的 MP4、MOV 或 M4V 视频');
+  const hash = createHash('sha256');
+  for await (const chunk of fs.createReadStream(videoPath)) hash.update(chunk);
+  return { videoHash: hash.digest('hex'), videoSize: stat.size, videoModified: Math.floor(stat.mtimeMs), videoDuration: mp4Duration(videoPath) };
+}
+function checkCoverImage(file: string): string {
+  if (!['.png', '.jpg', '.jpeg'].includes(path.extname(file).toLowerCase()) || fs.statSync(file).size === 0) {
+    throw Error('封面需要非空的 PNG 或 JPEG 图片');
+  }
+  return file;
+}
+export async function buildDirectDraft(input: DirectDraftInput): Promise<Draft> {
+  const videoPath = localFile(input.video, '视频');
+  const videoMeta = await inspectVideo(videoPath);
+  const rawTitle = input.title !== undefined && input.title.trim() !== ''
+    ? input.title
+    : path.basename(videoPath, path.extname(videoPath));
+  const title = text(rawTitle, '标题');
+  if ([...title].length > 80) throw Error('B 站标题超过 80 字，请先修改');
+  if (input.content !== undefined && (typeof input.content !== 'string' || input.content.includes('\0'))) throw Error('简介格式无效');
+  const content = (input.content ?? '').trim();
+  const rawTags = input.tags === undefined
+    ? []
+    : Array.isArray(input.tags)
+      ? input.tags
+      : input.tags.split(/[,，、]+/).map(part => part.trim()).filter(Boolean);
+  const normalizedTags = normalizeTagList(rawTags, '话题应是最多 10 项的列表');
+  if ([...content].length > 2000) throw Error('简介超过 2000 字，请先精简');
+  const covers: Draft['covers'] = {};
+  if (input.cover !== undefined && input.cover.trim() !== '') {
+    covers['16:10'] = checkCoverImage(localFile(input.cover, '封面'));
+  }
+  return { title, content, tags: normalizedTags, video: videoPath, covers, ...videoMeta };
 }
 export async function readDraft(root: string): Promise<Draft> {
   const file = projectFile(root, 'publish.md');
@@ -56,25 +107,13 @@ export async function readDraft(root: string): Promise<Draft> {
   const platformTags = copy.platform_hashtags ? record(copy.platform_hashtags) : {};
   const ownTags = Object.hasOwn(platformTags, 'bilibili');
   const tags = ownTags ? platformTags.bilibili : copy.hashtags ?? [];
-  if (!Array.isArray(tags) || tags.length > 10) throw Error(ownTags ? 'B 站话题（copy.platform_hashtags.bilibili）应是最多 10 项的列表' : '话题应是最多 10 项的列表');
-  const normalizedTags = [...new Set(tags.map(tag => {
-    const normalized = text(tag, '话题').replace(/^#/, '');
-    if (!normalized || [...normalized].length > 20 || /[#\x00-\x1f]/.test(normalized)) throw Error('标签须在 20 字以内，不能有控制字符或多余的 #');
-    return normalized;
-  }))];
+  const normalizedTags = normalizeTagList(tags, ownTags ? 'B 站话题（copy.platform_hashtags.bilibili）应是最多 10 项的列表' : '话题应是最多 10 项的列表');
   if ([...content].length > 2000) throw Error('简介超过 2000 字，请先精简');
   const videoPath = projectFile(root, text(video.path, '视频路径'));
-  if (!['.mp4', '.mov', '.m4v'].includes(path.extname(videoPath).toLowerCase()) || fs.statSync(videoPath).size === 0) throw Error('请选择非空的 MP4、MOV 或 M4V 视频');
-  const hash = createHash('sha256');
-  for await (const chunk of fs.createReadStream(videoPath)) hash.update(chunk);
-  const videoHash = hash.digest('hex');
-  if (video.sha256 && video.sha256 !== videoHash) throw Error('成片已变动，请先刷新发布信息');
+  const videoMeta = await inspectVideo(videoPath);
+  if (video.sha256 && video.sha256 !== videoMeta.videoHash) throw Error('成片已变动，请先刷新发布信息');
   const covers = pickCovers(root, cover.images);
-  const stat = fs.statSync(videoPath);
-  return {
-    title, content, tags: normalizedTags, video: videoPath, videoHash, covers,
-    videoSize: stat.size, videoModified: Math.floor(stat.mtimeMs), videoDuration: mp4Duration(videoPath),
-  };
+  return { title, content, tags: normalizedTags, video: videoPath, covers, ...videoMeta };
 }
 
 /**
@@ -130,10 +169,7 @@ function pickCovers(root: string, images: unknown): Draft['covers'] {
     if (!paths.length) continue;
     if (paths.length > 1) throw Error(`有多张 ${ratio} 候选封面，请在片场为 B 站登记一张明确的封面`);
     const file = projectFile(root, paths[0]);
-    if (!['.png', '.jpg', '.jpeg'].includes(path.extname(file).toLowerCase()) || fs.statSync(file).size === 0) {
-      throw Error('封面需要非空的 PNG 或 JPEG 图片');
-    }
-    covers[ratio] = file;
+    covers[ratio] = checkCoverImage(file);
   }
   return covers;
 }
